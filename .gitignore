@@ -1,0 +1,35 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.kdbx
+id_rsa*
+id_ed25519*
+**/internal_users.yml
+**/wazuh_indexer_ssl_certs/
+
+# Runtime data, logs, evidence
+data/
+logs/
+*.log
+evidence/
+*.evtx
+*.pcap
+*.pcapng
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+
+# Editor and tool folders
+.vscode/
+.idea/
+.claude/
+CLAUDE.md

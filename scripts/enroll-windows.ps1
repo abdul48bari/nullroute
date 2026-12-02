@@ -126,4 +126,23 @@ for ($i = 0; $i -lt 12; $i++) {
   if (Select-String -Path $OssecLog -Pattern "Connected to the server" -Quiet) { $connected = $true; break }
 }
 if (-not $connected) { Die "Agent did not connect within 60s. Check: Get-Content '$OssecLog' -Tail 20" }
-Ok "Agent '$AgentName' enrolled and connected to $Manager. It should now show as Active in the dashboard."
+Ok "Agent connected to $Manager"
+
+# The group config (which logs to collect) arrives from the manager after the
+# first connection. Wait for it, then restart once so the agent applies it.
+Info "Waiting for the '$Group' group config from the manager"
+$shared = Join-Path $AgentDir "shared\agent.conf"
+$received = $false
+for ($i = 0; $i -lt 24; $i++) {
+  if ((Test-Path $shared) -and (Select-String -Path $shared -Pattern "Nullroute" -Quiet)) { $received = $true; break }
+  Start-Sleep 5
+}
+if (-not $received) { Die "Group config not received within 2 minutes. Check that the '$Group' group exists on the server." }
+Restart-Service WazuhSvc
+$reading = $false
+for ($i = 0; $i -lt 12; $i++) {
+  Start-Sleep 5
+  if (Select-String -Path $OssecLog -Pattern "Analyzing event log: 'Microsoft-Windows-Sysmon/Operational'" -Quiet) { $reading = $true; break }
+}
+if (-not $reading) { Die "Agent restarted but is not reading Sysmon events. Check: Get-Content '$OssecLog' -Tail 20" }
+Ok "Agent '$AgentName' enrolled in group '$Group' and collecting Sysmon + PowerShell logs. It should now show as Active in the dashboard."

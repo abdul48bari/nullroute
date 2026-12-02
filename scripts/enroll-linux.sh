@@ -26,14 +26,17 @@ for a in "$@"; do
 done
 MANAGER="${ARGS[0]:-}"
 AGENT_NAME="${ARGS[1]:-$(hostname)}"
-VERSION="${WAZUH_VERSION:-4.14.11}"
+AGENT_VERSION="${WAZUH_VERSION:-4.14.11}"
 GROUP="${NULLROUTE_AGENT_GROUP:-linux}"
 
 [[ -n "$MANAGER" ]] || die "Usage: sudo $0 <manager-ip> [agent-name] [--reinstall]"
 [[ "$(id -u)" -eq 0 ]] || die "Run this script with sudo"
-source /etc/os-release
-[[ "$ID" == "ubuntu" || "$ID" == "debian" || "${ID_LIKE:-}" == *debian* ]] \
-  || die "This script supports Debian/Ubuntu only (detected: $ID)"
+# Read the OS id in a subshell: sourcing /etc/os-release directly would overwrite
+# variables like VERSION in this script.
+OS_ID="$(. /etc/os-release && echo "${ID:-}")"
+OS_LIKE="$(. /etc/os-release && echo "${ID_LIKE:-}")"
+[[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" || "$OS_LIKE" == *debian* ]] \
+  || die "This script supports Debian/Ubuntu only (detected: $OS_ID)"
 
 ENROLL_PW="${NULLROUTE_ENROLL_PASSWORD:-}"
 if [[ -z "$ENROLL_PW" ]]; then
@@ -44,8 +47,10 @@ fi
 # ------------------------------------------------------- prerequisites ---
 info "Installing prerequisites (curl, gnupg, auditd, netcat)"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq curl gnupg auditd netcat-openbsd >/dev/null
+# Wait (up to 10 min) if another apt process, e.g. unattended-upgrades, holds the lock.
+APT=(apt-get -o DPkg::Lock::Timeout=600)
+"${APT[@]}" update -qq
+"${APT[@]}" install -y -qq curl gnupg auditd netcat-openbsd >/dev/null
 ok "Prerequisites installed"
 
 info "Checking connectivity to $MANAGER"
@@ -61,9 +66,9 @@ curl -fsSL https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --dearmor --yes -o
 chmod 644 /usr/share/keyrings/wazuh.gpg
 echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" \
   > /etc/apt/sources.list.d/wazuh.list
-apt-get update -qq
+"${APT[@]}" update -qq
 policy="$(apt-cache policy wazuh-agent)"
-[[ "$policy" == *"${VERSION}-1"* ]] || die "wazuh-agent ${VERSION}-1 not found in the Wazuh repository"
+[[ "$policy" == *"${AGENT_VERSION}-1"* ]] || die "wazuh-agent ${AGENT_VERSION}-1 not found in the Wazuh repository"
 ok "Repository added and verified"
 
 # ------------------------------------------------------------- remove ---
@@ -72,7 +77,7 @@ if dpkg -s wazuh-agent >/dev/null 2>&1; then
     info "--reinstall: removing the existing agent and its old keys"
     systemctl stop wazuh-agent 2>/dev/null || true
     apt-mark unhold wazuh-agent >/dev/null
-    apt-get purge -y -qq wazuh-agent >/dev/null
+    "${APT[@]}" purge -y -qq wazuh-agent >/dev/null
     rm -rf /var/ossec
     ok "Old agent removed"
   else
@@ -81,10 +86,10 @@ if dpkg -s wazuh-agent >/dev/null 2>&1; then
 fi
 
 # -------------------------------------------------------------- agent ---
-info "Installing wazuh-agent ${VERSION}-1 as '$AGENT_NAME' (group: $GROUP)"
+info "Installing wazuh-agent ${AGENT_VERSION}-1 as '$AGENT_NAME' (group: $GROUP)"
 WAZUH_MANAGER="$MANAGER" WAZUH_AGENT_NAME="$AGENT_NAME" WAZUH_AGENT_GROUP="$GROUP" \
 WAZUH_REGISTRATION_PASSWORD="$ENROLL_PW" \
-  apt-get install -y -qq "wazuh-agent=${VERSION}-1" >/dev/null
+  "${APT[@]}" install -y -qq "wazuh-agent=${AGENT_VERSION}-1" >/dev/null
 # Never let apt upgrade the agent past the manager's version.
 apt-mark hold wazuh-agent >/dev/null
 ok "wazuh-agent installed"
@@ -116,4 +121,21 @@ for i in $(seq 1 12); do
   sleep 5
   (( i == 12 )) && die "Agent did not connect within 60s. Check: tail -20 /var/ossec/logs/ossec.log"
 done
-ok "Agent '$AGENT_NAME' enrolled and connected to $MANAGER. It should now show as Active in the dashboard."
+ok "Agent connected to $MANAGER"
+
+# The group config (which logs to collect) arrives from the manager after the
+# first connection. Wait for it, then restart once so the agent applies it.
+info "Waiting for the '$GROUP' group config from the manager"
+SHARED="/var/ossec/etc/shared/agent.conf"
+for i in $(seq 1 24); do
+  if [[ -f "$SHARED" ]] && grep -q "Nullroute" "$SHARED"; then break; fi
+  sleep 5
+  (( i == 24 )) && die "Group config not received within 2 minutes. Check that the '$GROUP' group exists on the server."
+done
+systemctl restart wazuh-agent
+for i in $(seq 1 12); do
+  if grep -q "Analyzing file: '/var/log/audit/audit.log'" /var/ossec/logs/ossec.log 2>/dev/null; then break; fi
+  sleep 5
+  (( i == 12 )) && die "Agent restarted but is not reading the audit log. Check: tail -20 /var/ossec/logs/ossec.log"
+done
+ok "Agent '$AGENT_NAME' enrolled in group '$GROUP' and collecting audit logs. It should now show as Active in the dashboard."

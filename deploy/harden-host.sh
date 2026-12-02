@@ -35,8 +35,10 @@ fi
 # -------------------------------------------------- automatic updates ---
 info "Enabling automatic security updates"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq unattended-upgrades ufw >/dev/null
+# Wait (up to 10 min) if another apt process, e.g. unattended-upgrades, holds the lock.
+APT=(apt-get -o DPkg::Lock::Timeout=600)
+"${APT[@]}" update -qq
+"${APT[@]}" install -y -qq unattended-upgrades ufw >/dev/null
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";

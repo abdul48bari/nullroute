@@ -3,16 +3,26 @@
   Nullroute - enroll a Windows endpoint.
 .DESCRIPTION
   Installs Sysmon (or updates its config if already installed) and the Wazuh
-  agent pinned to the manager's version, adds the Sysmon event channel to the
-  agent config, and connects it to the Nullroute server.
+  agent pinned to the manager's version, then enrolls it with the enrollment
+  password into the "windows" agent group, whose log collection (Sysmon,
+  PowerShell) is managed centrally from the SOC server.
 .EXAMPLE
   Set-ExecutionPolicy -Scope Process Bypass -Force
   .\enroll-windows.ps1 -Manager 192.168.19.10 -AgentName win10-victim
+.EXAMPLE
+  # After the SOC server was rebuilt: replace the existing agent
+  .\enroll-windows.ps1 -Manager 192.168.19.10 -AgentName win10-victim -Reinstall
+.NOTES
+  The enrollment password (WAZUH_ENROLLMENT_PASSWORD in the server's .env) is
+  prompted for, or can be passed with -EnrollPassword for unattended rollout.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Manager,
   [string]$AgentName = $env:COMPUTERNAME,
-  [string]$Version   = "4.14.11"
+  [string]$Group     = "windows",
+  [string]$Version   = "4.14.11",
+  [string]$EnrollPassword,
+  [switch]$Reinstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,17 +38,25 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
   [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { Die "Run this script from PowerShell opened as Administrator." }
 
+if (-not $EnrollPassword) {
+  $sec = Read-Host "Enrollment password (WAZUH_ENROLLMENT_PASSWORD from the server's .env)" -AsSecureString
+  $EnrollPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+}
+if (-not $EnrollPassword) { Die "An enrollment password is required." }
+
 $WorkDir   = "C:\Tools\Nullroute"
 $SysmonDir = Join-Path $WorkDir "Sysmon"
-$OssecConf = "C:\Program Files (x86)\ossec-agent\ossec.conf"
-$OssecLog  = "C:\Program Files (x86)\ossec-agent\ossec.log"
+$AgentDir  = "C:\Program Files (x86)\ossec-agent"
+$OssecLog  = Join-Path $AgentDir "ossec.log"
+$Msi       = Join-Path $WorkDir "wazuh-agent-$Version-1.msi"
 New-Item -ItemType Directory -Force $SysmonDir | Out-Null
 
 # ------------------------------------------------------- connectivity ---
 Info "Checking connectivity to $Manager"
 foreach ($port in 1514, 1515) {
-  $ok = Test-NetConnection $Manager -Port $port -WarningAction SilentlyContinue -InformationLevel Quiet
-  if (-not $ok) { Die "Cannot reach ${Manager}:$port. Check the VM network and that Wazuh is running." }
+  $reach = Test-NetConnection $Manager -Port $port -WarningAction SilentlyContinue -InformationLevel Quiet
+  if (-not $reach) { Die "Cannot reach ${Manager}:$port. Check the network and that Wazuh is running." }
 }
 Ok "Manager reachable on 1514 and 1515"
 
@@ -74,33 +92,27 @@ if ((Get-Service Sysmon64).Status -ne "Running") { Die "Sysmon64 service is not 
 Ok "Sysmon running"
 
 # --------------------------------------------------------------- agent ---
+Info "Downloading Wazuh agent $Version"
+try {
+  Invoke-WebRequest "https://packages.wazuh.com/4.x/windows/wazuh-agent-$Version-1.msi" -OutFile $Msi -UseBasicParsing
+} catch { Die "Wazuh agent $Version not found. Check the -Version parameter." }
+
 if (Get-Service WazuhSvc -ErrorAction SilentlyContinue) {
-  Warn "Wazuh agent already installed, skipping install"
-} else {
-  $msi = Join-Path $WorkDir "wazuh-agent-$Version-1.msi"
-  Info "Downloading Wazuh agent $Version"
-  try {
-    Invoke-WebRequest "https://packages.wazuh.com/4.x/windows/wazuh-agent-$Version-1.msi" -OutFile $msi -UseBasicParsing
-  } catch { Die "Wazuh agent $Version not found. Check the -Version parameter." }
-  Info "Installing Wazuh agent as '$AgentName'"
-  $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn WAZUH_MANAGER=`"$Manager`" WAZUH_AGENT_NAME=`"$AgentName`""
-  if ($p.ExitCode -notin 0, 3010) { Die "Agent installer failed with exit code $($p.ExitCode)." }
-  Ok "Wazuh agent installed"
+  if (-not $Reinstall) { Die "Wazuh agent is already installed. Re-run with -Reinstall to replace it (e.g. after a server rebuild)." }
+  Info "-Reinstall: removing the existing agent and its old keys"
+  Stop-Service WazuhSvc -ErrorAction SilentlyContinue
+  $u = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/x `"$Msi`" /qn"
+  if ($u.ExitCode -notin 0, 1605, 3010) { Die "Agent uninstall failed with exit code $($u.ExitCode)." }
+  if (Test-Path $AgentDir) { Remove-Item $AgentDir -Recurse -Force }
+  Ok "Old agent removed"
 }
 
-# ------------------------------------------------- sysmon log channel ---
-if (-not (Select-String -Path $OssecConf -Pattern "Microsoft-Windows-Sysmon/Operational" -Quiet)) {
-  Add-Content -Path $OssecConf -Value @"
-
-<ossec_config>
-  <localfile>
-    <location>Microsoft-Windows-Sysmon/Operational</location>
-    <log_format>eventchannel</log_format>
-  </localfile>
-</ossec_config>
-"@
-  Ok "Agent configured to collect Sysmon events"
-}
+Info "Installing Wazuh agent as '$AgentName' (group: $Group)"
+$msiArgs = "/i `"$Msi`" /qn WAZUH_MANAGER=`"$Manager`" WAZUH_AGENT_NAME=`"$AgentName`" " +
+           "WAZUH_AGENT_GROUP=`"$Group`" WAZUH_REGISTRATION_PASSWORD=`"$EnrollPassword`""
+$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList $msiArgs
+if ($p.ExitCode -notin 0, 3010) { Die "Agent installer failed with exit code $($p.ExitCode)." }
+Ok "Wazuh agent installed"
 
 # --------------------------------------------------------------- start ---
 Info "Starting the agent"
@@ -108,7 +120,10 @@ Restart-Service WazuhSvc
 $connected = $false
 for ($i = 0; $i -lt 12; $i++) {
   Start-Sleep 5
+  if (Select-String -Path $OssecLog -Pattern "Invalid password" -Quiet) {
+    Die "The manager rejected the enrollment password. Check WAZUH_ENROLLMENT_PASSWORD in the server's .env."
+  }
   if (Select-String -Path $OssecLog -Pattern "Connected to the server" -Quiet) { $connected = $true; break }
 }
 if (-not $connected) { Die "Agent did not connect within 60s. Check: Get-Content '$OssecLog' -Tail 20" }
-Ok "Agent '$AgentName' connected to $Manager. It should now show as Active in the dashboard."
+Ok "Agent '$AgentName' enrolled and connected to $Manager. It should now show as Active in the dashboard."

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Nullroute - Phase 1
-# Deploys a Wazuh single-node stack (manager, indexer, dashboard) in Docker,
-# replaces every default credential with generated secrets, and verifies
-# that the dashboard, indexer and API all accept the new credentials.
+# Deploys a hardened Wazuh single-node stack (manager, indexer, dashboard) in Docker:
+#   - every default credential replaced with generated secrets
+#   - indexer (9200) and API (55000) reachable from this host only
+#   - endpoints need an enrollment password to join
+#   - agent groups ("windows", "linux") with centrally managed config
+#   - Nullroute tamper rules (agent stopped / disconnected)
+# and verifies each of these before finishing.
 #
 # Usage:
 #   ./deploy/wazuh.sh            fresh install
-#   ./deploy/wazuh.sh --reset    destroy the existing Wazuh stack and data, then reinstall
+#   ./deploy/wazuh.sh --reset    destroy the existing Nullroute Wazuh stack and data, then reinstall
 
 set -euo pipefail
 
@@ -14,6 +18,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="$REPO_ROOT/.env"
 ENV_EXAMPLE="$REPO_ROOT/.env.example"
+GROUPS_DIR="$SCRIPT_DIR/agent-groups"
+RULES_FILE="$SCRIPT_DIR/rules/nullroute_rules.xml"
 
 info() { printf '\033[1;34m[*]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
@@ -26,6 +32,10 @@ RESET=false
 # ---------------------------------------------------------------- config ---
 [[ -f "$ENV_FILE" ]] || { [[ -f "$ENV_EXAMPLE" ]] || die ".env.example not found in $REPO_ROOT"; cp "$ENV_EXAMPLE" "$ENV_FILE"; }
 chmod 600 "$ENV_FILE"
+# Older .env files may predate a variable; add any that are missing.
+for var in WAZUH_ADMIN_PASSWORD WAZUH_API_PASSWORD WAZUH_ENROLLMENT_PASSWORD; do
+  grep -q "^$var=" "$ENV_FILE" || echo "$var=" >> "$ENV_FILE"
+done
 set -a
 # shellcheck source=/dev/null
 source "$ENV_FILE"
@@ -37,7 +47,7 @@ STACK_DIR="${NULLROUTE_STACK_DIR:-$HOME/nullroute-stack}"
 WAZUH_DIR="$STACK_DIR/wazuh-docker"
 HOST_IP="${NULLROUTE_HOST_IP:-$(hostname -I | awk '{print $1}')}"
 
-# Random password: 22 alphanumerics plus a '.', guaranteed upper, lower and digit.
+# Random secret: 22 alphanumerics plus a '.', guaranteed upper, lower and digit.
 # Only [A-Za-z0-9.] so it is safe inside YAML, sed and shell quoting.
 gen_pw() {
   local p
@@ -53,13 +63,17 @@ gen_pw() {
 
 set_env() { sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; }
 
+json_field() { python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get(sys.argv[1], ""))' "$1"; }
+
 # ------------------------------------------------------------- preflight ---
 info "Preflight checks"
-for cmd in docker git openssl curl; do
+for cmd in docker git openssl curl python3; do
   command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
 done
 docker compose version >/dev/null 2>&1 || die "Docker Compose plugin is not installed"
 docker info >/dev/null 2>&1 || die "Cannot talk to Docker. Is your user in the docker group? (log out and back in after adding it)"
+[[ -d "$GROUPS_DIR/windows" && -d "$GROUPS_DIR/linux" && -f "$RULES_FILE" ]] \
+  || die "Missing deploy/agent-groups or deploy/rules. Run this from a complete copy of the repo."
 
 mem_gb=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
 (( mem_gb >= 12 )) || warn "Only ${mem_gb}GB RAM detected. 16GB+ is recommended for the full Nullroute stack."
@@ -84,16 +98,14 @@ if [[ -d "$WAZUH_DIR" ]]; then
 fi
 
 # ------------------------------------------------------------- secrets ---
-if [[ -z "${WAZUH_ADMIN_PASSWORD:-}" ]]; then
-  WAZUH_ADMIN_PASSWORD="$(gen_pw)"; set_env WAZUH_ADMIN_PASSWORD "$WAZUH_ADMIN_PASSWORD"
-  ok "Generated a new admin password (saved in .env)"
-fi
-if [[ -z "${WAZUH_API_PASSWORD:-}" ]]; then
-  WAZUH_API_PASSWORD="$(gen_pw)"; set_env WAZUH_API_PASSWORD "$WAZUH_API_PASSWORD"
-  ok "Generated a new API password (saved in .env)"
-fi
-[[ "$WAZUH_ADMIN_PASSWORD" =~ ^[A-Za-z0-9._-]+$ && "$WAZUH_API_PASSWORD" =~ ^[A-Za-z0-9._-]+$ ]] \
-  || die "Passwords in .env may only contain letters, numbers, '.', '_' and '-'"
+for var in WAZUH_ADMIN_PASSWORD WAZUH_API_PASSWORD WAZUH_ENROLLMENT_PASSWORD; do
+  if [[ -z "${!var:-}" ]]; then
+    printf -v "$var" '%s' "$(gen_pw)"
+    set_env "$var" "${!var}"
+    ok "Generated $var (saved in .env)"
+  fi
+  [[ "${!var}" =~ ^[A-Za-z0-9._-]+$ ]] || die "$var in .env may only contain letters, numbers, '.', '_' and '-'"
+done
 
 # ---------------------------------------------------------------- fetch ---
 info "Cloning wazuh-docker v$WAZUH_VERSION into $WAZUH_DIR"
@@ -105,6 +117,7 @@ cd "$WAZUH_DIR/single-node"
 COMPOSE="docker-compose.yml"
 USERS="config/wazuh_indexer/internal_users.yml"
 DASH_CFG="config/wazuh_dashboard/wazuh.yml"
+MGR_CFG="config/wazuh_cluster/wazuh_manager.conf"
 
 # ---------------------------------------------------------------- certs ---
 info "Generating TLS certificates"
@@ -115,6 +128,20 @@ ok "Certificates generated"
 sed -i -E "s/-Xms[0-9]+[gGmM] -Xmx[0-9]+[gGmM]/-Xms${WAZUH_INDEXER_HEAP} -Xmx${WAZUH_INDEXER_HEAP}/" "$COMPOSE"
 grep -q "Xmx${WAZUH_INDEXER_HEAP}" "$COMPOSE" || die "Could not set indexer heap in $COMPOSE"
 ok "Indexer heap set to $WAZUH_INDEXER_HEAP"
+
+# ------------------------------------------------------- network exposure ---
+# The indexer (9200) and API (55000) are only used by the other containers and
+# by this host. Bind them to 127.0.0.1 so the LAN can't reach them.
+# (Docker-published ports bypass ufw, so binding is the reliable control.)
+sed -i -E 's/^([[:space:]]*-[[:space:]]*)"?(9200|55000):(9200|55000)"?[[:space:]]*$/\1"127.0.0.1:\2:\3"/' "$COMPOSE"
+grep -q '"127.0.0.1:9200:9200"' "$COMPOSE" && grep -q '"127.0.0.1:55000:55000"' "$COMPOSE" \
+  || die "Could not restrict ports 9200/55000 in $COMPOSE (unexpected compose format)"
+ok "Indexer and API restricted to localhost (LAN sees only 443, 1514, 1515, 514/udp)"
+
+# ------------------------------------------------------ enrollment auth ---
+sed -i 's|<use_password>no</use_password>|<use_password>yes</use_password>|' "$MGR_CFG"
+grep -q "<use_password>yes</use_password>" "$MGR_CFG" || die "Could not enable enrollment password in $MGR_CFG"
+ok "Enrollment password required for new agents"
 
 # ----------------------------------------------------------- credentials ---
 info "Replacing default credentials"
@@ -172,23 +199,65 @@ code="$(curl -sk -o /dev/null -w '%{http_code}' -u "admin:SecretPassword" https:
 [[ "$code" == "401" ]] || die "The default admin password still works (HTTP $code)"
 ok "Indexer: new admin password works, default password rejected"
 
-for i in $(seq 1 36); do
-  token="$(curl -sk -u "wazuh-wui:$WAZUH_API_PASSWORD" -X POST "https://localhost:55000/security/user/authenticate?raw=true" || true)"
-  [[ "$token" == eyJ* ]] && break
-  sleep 5
-  (( i == 36 )) && die "Wazuh API did not accept the new API password within 3 minutes"
-done
+get_token() {
+  local t
+  for i in $(seq 1 36); do
+    t="$(curl -sk -u "wazuh-wui:$WAZUH_API_PASSWORD" -X POST "https://localhost:55000/security/user/authenticate?raw=true" || true)"
+    if [[ "$t" == eyJ* ]]; then printf '%s' "$t"; return 0; fi
+    sleep 5
+  done
+  return 1
+}
+TOKEN="$(get_token)" || die "Wazuh API did not accept the new API password within 3 minutes"
 ok "API: new wazuh-wui password works"
+
+api() {  # api METHOD PATH [extra curl args...]
+  local method="$1" path="$2"; shift 2
+  curl -sk -X "$method" "https://localhost:55000$path" -H "Authorization: Bearer $TOKEN" "$@"
+}
+
+# ----------------------------------------------------- enrollment secret ---
+info "Installing the enrollment password on the manager"
+MGR="$(docker compose ps -q wazuh.manager)"
+printf '%s' "$WAZUH_ENROLLMENT_PASSWORD" | docker exec -i "$MGR" bash -c \
+  'cat > /var/ossec/etc/authd.pass && chown root:wazuh /var/ossec/etc/authd.pass && chmod 640 /var/ossec/etc/authd.pass'
+ok "Enrollment password installed"
+
+# --------------------------------------------------------- agent groups ---
+for group in windows linux; do
+  resp="$(api POST /groups -H "Content-Type: application/json" -d "{\"group_id\":\"$group\"}")"
+  err="$(json_field error <<<"$resp")"
+  [[ "$err" == "0" || "$resp" == *"already exists"* ]] || die "Could not create agent group '$group': $resp"
+  resp="$(api PUT "/groups/$group/configuration" -H "Content-Type: application/xml" --data-binary "@$GROUPS_DIR/$group/agent.conf")"
+  [[ "$(json_field error <<<"$resp")" == "0" ]] || die "Could not push config for group '$group': $resp"
+  ok "Agent group '$group' created with centrally managed config"
+done
+
+# --------------------------------------------------------- custom rules ---
+resp="$(api PUT "/rules/files/nullroute_rules.xml?overwrite=true" -H "Content-Type: application/octet-stream" --data-binary "@$RULES_FILE")"
+[[ "$(json_field error <<<"$resp")" == "0" ]] || die "Could not upload Nullroute rules: $resp"
+resp="$(api GET /manager/configuration/validation)"
+[[ "$resp" == *'"status": "OK"'* || "$resp" == *'"status":"OK"'* ]] || die "Manager config validation failed: $resp"
+ok "Nullroute tamper rules uploaded and validated"
+
+info "Restarting the manager to apply enrollment auth and rules"
+api PUT /manager/restart >/dev/null
+sleep 20
+TOKEN="$(get_token)" || die "Manager did not come back after restart"
+authd="$(docker exec "$MGR" /var/ossec/bin/wazuh-control status 2>/dev/null | grep -i "wazuh-authd" || true)"
+[[ "$authd" == *"is running"* ]] || die "wazuh-authd is not running after restart: $authd"
+ok "Manager restarted; enrollment service running with password auth"
 
 # -------------------------------------------------------------- summary ---
 cat <<EOF
 
-$(printf '\033[1;32m')Wazuh is up.$(printf '\033[0m')
+$(printf '\033[1;32m')Wazuh is up and hardened.$(printf '\033[0m')
 
   Dashboard : https://$HOST_IP   (user: admin, password: WAZUH_ADMIN_PASSWORD in .env)
   Stack dir : $WAZUH_DIR   (outside the repo, never committed)
+  Exposed   : 443 (dashboard), 1514/1515 (agents), 514/udp (syslog). 9200 and 55000 are localhost-only.
 
-Enroll endpoints:
+Enroll endpoints (they will ask for WAZUH_ENROLLMENT_PASSWORD from .env):
   Linux   : sudo ./scripts/enroll-linux.sh $HOST_IP <agent-name>
   Windows : (admin PowerShell)
             Set-ExecutionPolicy -Scope Process Bypass -Force

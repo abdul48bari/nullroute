@@ -1,0 +1,23 @@
+<!-- Nullroute custom rules. Rule IDs 100100-100199 are reserved for Nullroute. -->
+<group name="nullroute,agent_health,">
+
+  <!-- Built-in rule 504 fires when an agent stops reporting. Silence can mean
+       a laptop went offline, or an attacker disabled the agent. -->
+  <rule id="100100" level="10">
+    <if_sid>504</if_sid>
+    <description>Nullroute: Wazuh agent disconnected. Endpoint offline or agent tampered with.</description>
+    <mitre>
+      <id>T1562.001</id>
+    </mitre>
+  </rule>
+
+  <!-- Built-in rule 506 fires when the agent service is stopped on the endpoint. -->
+  <rule id="100101" level="12">
+    <if_sid>506</if_sid>
+    <description>Nullroute: Wazuh agent was stopped on the endpoint. Possible defense evasion.</description>
+    <mitre>
+      <id>T1562.001</id>
+    </mitre>
+  </rule>
+
+</group>

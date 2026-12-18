@@ -38,7 +38,7 @@ Nullroute turns a set of well-known open-source security tools into one working 
 Coming next: a **local LLM analyst** that triages every alert without sending data off the server, and **automated attack simulation** that measures what the system actually detects.
 
 > [!NOTE]
-> **Work in progress.** Phase 1 (detection) is fully automated and tested from a clean install. Phase 2 (SOAR and case management) works end to end; its automation is in progress. See the [roadmap](#roadmap).
+> **Work in progress.** Phases 1 (detection) and 2 (SOAR and case management) are fully automated and tested from a clean install, with a built-in end-to-end self-test. Next up: enrichment and response. See the [roadmap](#roadmap).
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
   W -- "1514/1515" --> WM
   L -- "1514/1515" --> WM
   WM --> WI --> WD
-  WM -- "private network" --> S
+  WM -- "private network<br/>token-protected webhook" --> S
   S -- "service account API" --> I
   S -- "summary only" --> D
 ```
@@ -74,11 +74,13 @@ flowchart LR
 | Step | Component | What happens |
 |:---:|---|---|
 | 1 | Wazuh | Custom rule `100101` fires (level 12, MITRE ATT&CK T1562.001) |
-| 2 | Shuffle | Receives the alert over an internal Docker network, never the LAN |
-| 3 | DFIR-IRIS | An alert is opened with severity, tags and the full Wazuh event attached |
+| 2 | Shuffle | Receives the alert on a token-protected webhook over an internal Docker network |
+| 3 | DFIR-IRIS | An alert is opened as **High**, tagged `rule-100101` and `mitre-T1562.001`, with the full Wazuh event attached |
 | 4 | Discord | The analyst gets a summary card with the IRIS alert number |
 
 No manual step between the event on the endpoint and the notification.
+
+Wazuh alert levels map to IRIS severities: **10–11 → Medium**, **12–13 → High**, **14+ → Critical**. Only alerts at level 10 and above are forwarded (configurable with `WAZUH_ALERT_LEVEL`).
 
 ---
 
@@ -110,6 +112,7 @@ Every component ships with defaults that are unsafe to run as-is. Nullroute chan
 | 🗂️ Endpoint config | Configured by hand on each machine | Central agent groups (`windows`, `linux`) managed from the server |
 | 🚨 Tampering | Stopping the agent is a low-priority event | Custom rules alert on agent stop (level 12) and silence (level 10) |
 | 📜 TLS | IRIS ships a demo key pair published in its repository | Replaced with a certificate generated on the server |
+| 🪝 SOAR webhook | Anyone who learns the webhook URL can trigger the workflow | A random token header is required; requests without it are rejected (401), verified at install |
 | 🤖 SOAR → case management | Typically an admin API key | Least-privilege service account that can only create alerts |
 | 💬 Notifications | Full alert data sent to chat tools | Summary only; evidence stays on the server |
 | 🖥️ Host | Open SSH, manual patching | ufw, key-only SSH, no root login, automatic security updates |
@@ -132,7 +135,17 @@ git clone https://github.com/abdul48bari/nullroute && cd nullroute
 sudo ./deploy/harden-host.sh      # firewall, SSH hardening, automatic security updates
 ```
 
-**2. Enroll endpoints.** Each script asks for `WAZUH_ENROLLMENT_PASSWORD` from the server's `.env`.
+**2. Deploy SOAR and case management**
+
+```bash
+./deploy/iris.sh        # DFIR-IRIS with generated secrets, own TLS cert and an API-only service account
+./deploy/shuffle.sh     # Shuffle with internal ports on localhost and the default password replaced
+./deploy/soar-link.sh   # imports the workflow, protects the webhook, connects Wazuh, runs a self-test
+```
+
+`soar-link.sh` asks for an optional Discord webhook URL (input is hidden; press Enter to skip). It finishes by sending a test alert through the whole pipeline and confirming it arrives in IRIS.
+
+**3. Enroll endpoints.** Each script asks for `WAZUH_ENROLLMENT_PASSWORD` from the server's `.env`.
 
 <table>
 <tr><th>🐧 Linux (Debian / Ubuntu)</th><th>🪟 Windows (PowerShell as Administrator)</th></tr>
@@ -194,7 +207,7 @@ Both scripts run unattended when the password is supplied, so they can be rolled
 | Phase | Scope | Status |
 |:---:|---|:---:|
 | 1 | Wazuh, hardened install, endpoint enrollment, agent groups, tamper rules, host hardening | ✅ Done |
-| 2 | Shuffle + DFIR-IRIS: alert intake, IRIS alerts, Discord notifications | 🔄 Working, automating |
+| 2 | Shuffle + DFIR-IRIS: token-protected alert intake, severity mapping, IRIS alerts, Discord notifications, self-test | ✅ Done |
 | 3 | Enrichment (MISP, VirusTotal, AbuseIPDB) and Velociraptor response with human approval | ⏳ Planned |
 | 4 | Local LLM analyst (Ollama): structured verdicts, ATT&CK mapping, prompt-injection-safe design | ⏳ Planned |
 | 5 | Atomic Red Team scenarios and a Grafana scorecard: detection coverage, MTTD/MTTR, AI accuracy | ⏳ Planned |
@@ -216,6 +229,9 @@ Problems found while building and testing, each now handled by the scripts.
 - Agents reported "connected" before applying their central config, so logs silently weren't collected. The scripts now wait for the config and verify log collection.
 - Shuffle 2.3 auto-starts a pipeline container that tries to bind port 1514, the Wazuh agent port. Disabled explicitly.
 - Shuffle's swarm networking broke behind the host firewall and left workflow runs stuck; single-node installs use plain-Docker mode.
+- `docker compose restart` did not re-copy the mounted Wazuh config into the live one, so the integration silently never loaded. The installer now updates and checks the **live** config.
+- IRIS blocks interactive login for service accounts, so the service account and its API key are created through the admin API.
+- A health check using `set -o pipefail` with `wazuh-control status | grep -q` reported a running service as down: `grep -q` exits at the first match and the status command gets SIGPIPE. (`grep >/dev/null` behaves the same on GNU grep.) Checks now capture the output first, then match.
 - A gitleaks pre-commit hook blocked a commit containing a test with Wazuh's public default password; reviewed and allow-listed on that single line with a documented reason.
 
 </details>
@@ -229,8 +245,15 @@ nullroute/
 ├── deploy/
 │   ├── wazuh.sh            # hardened Wazuh deployment with self-verification
 │   ├── harden-host.sh      # firewall, SSH hardening, automatic updates
+│   ├── iris.sh             # hardened DFIR-IRIS + API-only service account
+│   ├── shuffle.sh          # hardened Shuffle (single-node, plain Docker)
+│   ├── soar-link.sh        # Wazuh → Shuffle → IRIS → Discord, with self-test
 │   ├── agent-groups/       # central endpoint config (windows, linux)
 │   └── rules/              # Nullroute detection rules
+├── integrations/
+│   └── custom-nullroute-shuffle.py  # Wazuh integration: severity, MITRE tags, webhook token
+├── workflows/
+│   └── wazuh-alert-intake.json      # Shuffle workflow template (no secrets)
 ├── scripts/
 │   ├── enroll-linux.sh     # endpoint enrollment (Debian / Ubuntu)
 │   └── enroll-windows.ps1  # endpoint enrollment (Windows, installs Sysmon)
